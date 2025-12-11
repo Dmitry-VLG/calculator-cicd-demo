@@ -1,0 +1,208 @@
+name: Java CI/CD Pipeline
+
+# ==========================================
+# ТРИГГЕРЫ - когда запускается pipeline
+# ==========================================
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  # Возможность ручного запуска
+  workflow_dispatch:
+
+# ==========================================
+# ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
+# ==========================================
+env:
+  JAVA_VERSION: '21'
+  ARTIFACT_NAME: calculator-cicd
+
+# ==========================================
+# ЗАДАНИЯ
+# ==========================================
+jobs:
+
+  # ------------------------------------------
+  # JOB 1: СБОРКА И ТЕСТИРОВАНИЕ
+  # Запускается на 3 ОС параллельно
+  # ------------------------------------------
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+
+    # Матрица для кроссплатформенного тестирования
+    strategy:
+      fail-fast: false  # Продолжать другие ОС при падении одной
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      # Шаг 1: Клонирование репозитория
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Шаг 2: Установка JDK 21
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      # Шаг 3: Сборка проекта (без тестов)
+      - name: Build with Maven
+        run: mvn clean compile -B
+
+      # Шаг 4: Запуск тестов
+      - name: Run tests
+        run: mvn test -B
+
+      # Шаг 5: Создание JAR-файла
+      - name: Package JAR
+        run: mvn package -DskipTests -B
+
+      # Шаг 6: Загрузка артефакта (только для Ubuntu)
+      - name: Upload artifact
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-${{ github.sha }}
+          path: target/*.jar
+          retention-days: 7
+
+      # Шаг 7: Публикация отчёта о тестах
+      - name: Publish Test Report
+        uses: mikepenz/action-junit-report@v4
+        if: always()
+        with:
+          report_paths: '**/target/surefire-reports/TEST-*.xml'
+          check_name: Test Report (${{ matrix.os }})
+
+  # ------------------------------------------
+  # JOB 2: АНАЛИЗ КОДА (опционально)
+  # ------------------------------------------
+  code-quality:
+    name: Code Quality Check
+    runs-on: ubuntu-latest
+    needs: build-and-test  # Зависимость от первого джоба
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      # Проверка стиля кода
+      - name: Check code style
+        run: mvn checkstyle:check -B || true
+        continue-on-error: true
+
+  # ------------------------------------------
+  # JOB 3: ДЕПЛОЙ
+  # Запускается только после успешных тестов
+  # ------------------------------------------
+  deploy:
+    name: Deploy Application
+    runs-on: ubuntu-latest
+    needs: [build-and-test, code-quality]  # Зависимости
+
+    # Деплой только при пуше в main
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: maven
+
+      # Сборка финального артефакта
+      - name: Build final JAR
+        run: mvn clean package -DskipTests -B
+
+      # Скачивание артефакта из предыдущего джоба
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-${{ github.sha }}
+          path: ./deploy-artifacts
+
+      # ------------------------------------------
+      # ВАРИАНТ A: Деплой через SSH на удалённый сервер
+      # ------------------------------------------
+      - name: Deploy via SSH
+        if: ${{ false }}  # Отключено - включи при наличии сервера
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          script: |
+            mkdir -p ~/app
+            cd ~/app
+            # Остановка предыдущей версии
+            pkill -f calculator-cicd || true
+            # Запуск новой версии
+            nohup java -jar calculator-cicd-1.0.0.jar > app.log 2>&1 &
+
+      # ------------------------------------------
+      # ВАРИАНТ B: Создание GitHub Release
+      # ------------------------------------------
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: target/*.jar
+          generate_release_notes: true
+
+      # ------------------------------------------
+      # ВАРИАНТ C: Деплой-симуляция (для демонстрации)
+      # ------------------------------------------
+      - name: Simulate Deployment
+        run: |
+          echo "=========================================="
+          echo "🚀 DEPLOYMENT SIMULATION"
+          echo "=========================================="
+          echo "📦 Artifact: calculator-cicd-1.0.0.jar"
+          echo "🌿 Branch: ${{ github.ref_name }}"
+          echo "📝 Commit: ${{ github.sha }}"
+          echo "👤 Author: ${{ github.actor }}"
+          echo "⏰ Time: $(date)"
+          echo "=========================================="
+          echo "✅ Deployment completed successfully!"
+          
+          # Проверка JAR-файла
+          ls -la target/*.jar
+          
+          # Тестовый запуск
+          echo "Running application test..."
+          java -jar target/calculator-cicd-1.0.0.jar
+
+  # ------------------------------------------
+  # JOB 4: УВЕДОМЛЕНИЕ О РЕЗУЛЬТАТЕ
+  # ------------------------------------------
+  notify:
+    name: Send Notification
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    if: always()
+
+    steps:
+      - name: Notification
+        run: |
+          if [ "${{ needs.deploy.result }}" == "success" ]; then
+            echo "✅ Pipeline completed successfully!"
+          else
+            echo "❌ Pipeline failed!"
+          fi
